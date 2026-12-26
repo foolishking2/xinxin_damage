@@ -1,6 +1,7 @@
+import math
 import random
 import numpy as np
-from scipy.stats import t, norm
+from scipy.stats import binomtest, t
 
 
 SIGNIFICANCE_LEVEL = 0.001 # 显著性水平。如果 P值 < SIGNIFICANCE_LEVEL，则认为公式不合理。
@@ -134,8 +135,8 @@ class MagicTowerSimulator:
         self.k_value = k_value if special_type == 'k_combo' else 1
         if self.special_type == 'magic':
             abnormal_prob = 0
-        self.have_abnormal = abnormal_prob > 1e-6
         self.abnormal_prob = float(abnormal_prob)
+        self.have_abnormal = self.abnormal_prob > 0
 
 
         # 战前属性调整 (坚固/仿攻)
@@ -160,6 +161,17 @@ class MagicTowerSimulator:
             return 1
         else:
             return 0
+
+    def _can_win_by_counter(self):
+        """勇士完全打不动怪物时，能否仅靠反弹获胜。"""
+        if self.emblem_type != 'overlord' or self.special_type == 'magic':
+            return False
+        if self.emblem_level == 3:
+            # 怪攻为 1 时普通反伤为 0，但 1 血的怪物仍可被直接反死。
+            return (self._round_half_up(self.m_atk / 3) > 0
+                    or self.m_hp_max <= self._round_half_up(self.m_atk / 2))
+        # 一、二阶只要基础伤害为正，四舍五入后的反伤就至少为 1。
+        return self._calculate_base_damage(self.m_atk, self.h_def, self.h_def_thresh) > 0
 
     def simulate_once(self, return_abnormal=False):
         """
@@ -192,26 +204,9 @@ class MagicTowerSimulator:
             # 取标准攻击伤害和破防伤害中的最大值
             max_potential_hero_dmg = max(max_potential_hero_dmg, breach_dmg)
             
-        # 3. 反弹 (Counter-Attack) 伤害潜力
-        # 根据不同等级的霸者之证，反弹时怪物承受伤害的计算规则不同：
-        #  - 等级1: 怪物承受 原始基础伤害 / 2（四舍五入）
-        #  - 等级2: 怪物承受 原始基础伤害
-        #  - 等级3: 怪物承受 怪物攻击力 / 3（四舍五入）  
-        counter_dmg_potential = 0
-        if self.emblem_type == 'overlord' and is_non_magic:
-            original_dmg_base = self._calculate_base_damage(self.m_atk, self.h_def, self.h_def_thresh)
-
-            if self.emblem_level == 1:
-                counter_dmg_potential = self._round_half_up(original_dmg_base / 2)
-            elif self.emblem_level == 2:
-                counter_dmg_potential = original_dmg_base
-            else:
-                # level 3
-                counter_dmg_potential = self._round_half_up(self.m_atk / 3)
-
-        # 最终判定：如果所有伤害来源都不能对怪物造成伤害，则战斗无法胜利 (np.nan)
-        if max_potential_hero_dmg <= 0 and counter_dmg_potential <= 0:
-             return np.nan
+        # 3. 普攻和破防都无效时，还要检查反弹的普通伤害和致死判定。
+        if max_potential_hero_dmg <= 0 and not self._can_win_by_counter():
+            return np.nan
         
         # ==================================================
         # END NEW UNWINNABLE CHECK
@@ -572,8 +567,8 @@ class MagicTowerSimulator:
                 nn_counter = self._round_half_up(original_dmg_base / 3)
 
             # 无法战斗判定
-            if all(x == 0 for x in mm) and (counter == 0 or self.special_type == 'magic'):
-                return np.nan   
+            if all(x == 0 for x in mm) and not self._can_win_by_counter():
+                return np.nan
 
             if self.special_type != 'magic':           
                 # 怪物对勇士的进攻手段
@@ -836,6 +831,26 @@ class MagicTowerSimulator:
         else:
             raise Exception('Unknown emblem_type.')
 
+    def _abnormal_combo_probabilities(self, can_instant_kill):
+        """无反弹时，一轮连击内既未异常也未秒杀的概率，以及先触发异常的概率。"""
+        hit = 1 - self.h_eva
+        kill = 0.16 if can_instant_kill else 0.0
+        risk = hit * (1 - kill) * self.abnormal_prob
+        stop = risk + hit * kill
+        if self.k_value == 1 or stop == 0 or stop == 1:
+            return 1 - stop, risk
+
+        # 直接做 1 - (1 - stop)**K 会把很小的正概率消成零。
+        log_continue = self.k_value * math.log1p(-stop)
+        return math.exp(log_continue), -math.expm1(log_continue) * (risk / stop)
+
+    @staticmethod
+    def _checked_probability(value):
+        """只修正递推引入的微小越界，保留区间内的所有正概率。"""
+        if not -1e-12 <= value <= 1 + 1e-12:
+            raise ArithmeticError(f"异常概率越界 {value}")
+        return min(1.0, max(0.0, float(value)))
+
     def calculate_abnormal_probability(self):
         """
         计算一次战斗后勇士进入异常状态的概率。
@@ -872,15 +887,7 @@ class MagicTowerSimulator:
             qq[2] = (1-p) * v
             mm[2] = 2
 
-            # p1表示怪物每次攻击勇士后勇士进入异常状态的概率（对勇士闪避/秒杀的情况也进行了考虑）
-            p1 = (1 - u) * self.abnormal_prob
-            if can_instant_kill:
-                p1 = (1 - 0.16) * (1 - u) * self.abnormal_prob
-
-            # p2表示怪物每次攻击勇士后被勇士秒杀的概率（对勇士闪避的情况也进行了考虑）
-            p2 = 0
-            if can_instant_kill:
-                p2 = 0.16 * (1 - u)
+            survive, risk = self._abnormal_combo_probabilities(can_instant_kill)
 
             # F[M]表示怪物剩余M次被勇士标准攻击后死亡，下一步为勇士攻击，勇士此时没有异常状态，而战后勇士进入异常状态的概率
             F = np.zeros(M+1)
@@ -891,13 +898,13 @@ class MagicTowerSimulator:
                 for i in range(3):
                     if m - mm[i] > 0:
                         if mm[i]==0:
-                            A += qq[i] * (1 - p1 - p2)**K
-                            B += qq[i] * ((1-p1-p2)**K*(-p1/(p1+p2)) + p1/(p1+p2))
+                            A += qq[i] * survive
+                            B += qq[i] * risk
                         else:
-                            B += qq[i] * ((1-p1-p2)**K*(F[m-mm[i]]-p1/(p1+p2)) + p1/(p1+p2))
+                            B += qq[i] * (risk + survive * F[m-mm[i]])
                 assert(A < 1 - 1e-6)
                 F[m] = B / (1 - A)
-            return F[M]
+            return self._checked_probability(F[M])
         elif self.emblem_type == 'hero':
             assert self.emblem_level >=2
             hero_base = self._calculate_base_damage(self.h_atk, self.m_def, self.h_atk_thresh)
@@ -934,22 +941,14 @@ class MagicTowerSimulator:
                 qq[2] = (1-p) * v
                 mm[2] = hero_base * 2
 
-            # p1表示怪物每次攻击勇士后勇士进入异常状态的概率（对勇士闪避/秒杀的情况也进行了考虑）
-            p1 = (1 - u) * self.abnormal_prob
-            if can_instant_kill:
-                p1 = (1 - 0.16) * (1 - u) * self.abnormal_prob
-
-            # p2表示怪物每次攻击勇士后被勇士秒杀的概率（对勇士闪避的情况也进行了考虑）
-            p2 = 0
-            if can_instant_kill:
-                p2 = 0.16 * (1 - u)
+            survive, risk = self._abnormal_combo_probabilities(can_instant_kill)
 
             # F[0][H]表示怪物生命值为H，下一步为勇士的第1次攻击，勇士此时没有异常状态，而战后勇士进入异常状态的概率
             # F[1][H]表示怪物生命值为H，下一步为勇士的第2次攻击，勇士此时没有异常状态，而战后勇士进入异常状态的概率
             # F[2][H]表示怪物生命值为H，下一步为怪物的大攻击，勇士此时没有异常状态，而战后勇士进入异常状态的概率
             # F[0][H] = sum( qq[i] * F[1][max(0,H - mm[i])]) )  (0<= i <=4)
             # F[1][H] = sum( qq[i] * F[2][max(0,H - mm[i])]) )  (0<= i <=4)
-            # F[2][H] = (1-p1-p2)**K*(F[0][H]-p1/(p1+p2)) + p1/(p1+p2)
+            # F[2][H] = risk + survive * F[0][H]
             F = np.zeros((3, H+1))
             for h in range(1, H+1):
                 # 计算F[0][h]
@@ -968,14 +967,14 @@ class MagicTowerSimulator:
                     else:
                         B[2] += A[1] * qq[j] * F[2][max(0, h - mm[j])]
 
-                A[0] = A[2] * (1 - p1 - p2)**K
-                B[0] = A[2] * ((1 - p1 - p2)**K * (-p1 / (p1 + p2)) + p1 / (p1 + p2)) + B[2]
+                A[0] = A[2] * survive
+                B[0] = A[2] * risk + B[2]
                 assert(A[0] < 1 - 1e-6)
                 F[0][h] = B[0] / (1 - A[0])
-                F[2][h] = (1 - p1 - p2)**K * (F[0][h] - p1 / (p1 + p2)) + p1 / (p1 + p2)
+                F[2][h] = risk + survive * F[0][h]
                 for j in range(5):
                     F[1][h] += qq[j] * F[2][max(0, h - mm[j])]
-            return F[0][H]
+            return self._checked_probability(F[0][H])
 
         elif self.emblem_type == 'overlord':
             lvl = self.emblem_level
@@ -1035,8 +1034,8 @@ class MagicTowerSimulator:
                 counter_big = self._round_half_up(self.m_atk / 2)
 
             # 无法战斗判定
-            if all(x == 0 for x in mm) and (counter == 0 or self.special_type == 'magic'):
-                return np.nan                   
+            if all(x == 0 for x in mm) and not self._can_win_by_counter():
+                return np.nan
 
             p0 = self.abnormal_prob
 
@@ -1082,7 +1081,7 @@ class MagicTowerSimulator:
                 # 计算F[i][h] (1<= i <= K)
                 for i in range(K, 0,-1):
                     F[i][h] = X[i] * F[i+1][h] + Y[i]
-            return F[0][H]
+            return self._checked_probability(F[0][H])
 
 
 
@@ -1117,7 +1116,7 @@ def print_statistics_abnormal(stats_dict):
         print("结果: 勇士无法击败怪物 (NaN)")
     else:
         print(f"异常状态次数 : {stats_dict['abnormal_count']}")
-        print(f"异常状态频率 : {stats_dict['abnormal_rate']:.4f}")
+        print(f"异常状态频率 {stats_dict['abnormal_rate']:.8g}")
     print("-" * 30) 
 
 
@@ -1173,9 +1172,10 @@ def run_test_case(title, description, sim_params, n_trials=20000):
     # 4. 打印结果对比
     
     # 针对 NaN/无法击败的情况
-    if np.isnan(formula_val) or np.isnan(stats['mean']):
-        print(f"【公式预期】: {'NaN' if np.isnan(formula_val) else f'{formula_val:.4f}'} (无法击败)")
-        print(f"【模拟结果】: {'NaN' if np.isnan(stats['mean']) else f'{stats['mean']:.4f}'} (无法击败)")
+    if np.isnan(formula_val) != np.isnan(stats['mean']):
+        raise AssertionError(f"能否击败的判定不一致，公式={formula_val}，模拟={stats['mean']}")
+    if np.isnan(formula_val):
+        print("公式与模拟均判定无法击败。")
         print_statistics(stats)
         return
 
@@ -1203,14 +1203,14 @@ def run_test_case(title, description, sim_params, n_trials=20000):
         
         # P 值计算 (双尾检验): 使用 t 分布的累计分布函数 (cdf)
         # p = 2 * P(T > |t_stat|)
-        p_value = 2 * (1 - t.cdf(np.abs(t_stat), df=df))
+        p_value = 2 * t.sf(np.abs(t_stat), df=df)
 
     print(f"【T检验 P值】: {p_value:.6f} (自由度 df={df}, 显著性水平={SIGNIFICANCE_LEVEL})")
     
     # 6. 判定和异常抛出
     if p_value < SIGNIFICANCE_LEVEL:
         print("\n!!! 假设检验失败 (T-Test) !!!")
-        print("=> 拒绝零假设：公式预期与模拟频率存在显著差异。")
+        print("=> 拒绝零假设：公式预期与模拟均值存在显著差异。")
         raise Exception(f"公式解析解与模拟均值显著不符 (P值: {p_value:.6f})")
     else:
         print("假设检验通过: 解析解与模拟均值无显著差异。")
@@ -1221,7 +1221,7 @@ def run_test_case(title, description, sim_params, n_trials=20000):
 def run_test_case2(title, description, sim_params, n_trials=20000):
     """
     自动化测试运行器
-    测试异常状态，并进行二项分布的 Z 假设检验。
+    测试异常状态，并进行双侧精确二项检验。
     零假设 H0: 公式解析解 (formula_val) = 真实的异常状态概率
     """
     print("=" * 60)
@@ -1256,7 +1256,7 @@ def run_test_case2(title, description, sim_params, n_trials=20000):
     print(f"【徽章类型】: {emblem_type} (等级 {sim_params.get('emblem_level', 0)})")
     
     abnormal_prob_param = sim_params.get('abnormal_prob', 0.0)
-    print(f"【异常状态参数】: {abnormal_prob_param:.4f}")
+    print(f"【异常状态参数】{abnormal_prob_param:.8g}")
     
     print("-" * 60)
     
@@ -1272,42 +1272,24 @@ def run_test_case2(title, description, sim_params, n_trials=20000):
     # 4. 打印结果对比
     
     # 针对 NaN/无法击败的情况 (假设NaN表示无法击败，无法计算概率)
-    if np.isnan(formula_val) or np.isnan(stats['abnormal_rate']):
-        print(f"【公式预期】: {'NaN' if np.isnan(formula_val) else f'{formula_val:.4f}'}")
-        print(f"【模拟频率】: {'NaN' if np.isnan(stats['abnormal_rate']) else f'{stats['abnormal_rate']:.4f}'}")
+    if np.isnan(formula_val) != np.isnan(stats['abnormal_rate']):
+        raise AssertionError(f"能否击败的判定不一致，公式={formula_val}，模拟={stats['abnormal_rate']}")
+    if np.isnan(formula_val):
         print("结果: 无法计算概率 (NaN)")
         print_statistics_abnormal(stats)
         return
 
     # 针对可计算概率的情况
-    print(f"【公式预期】: {formula_val:.4f}")
-    print(f"【模拟频率】: {stats['abnormal_rate']:.4f}")
+    print(f"【公式预期】{formula_val:.8g}")
+    print(f"【模拟频率】{stats['abnormal_rate']:.8g}")
     
     # 计算误差
     error = abs(stats['abnormal_rate'] - formula_val)
-    print(f"【误差分析】: 绝对误差 {error:.4f}")
+    print(f"【误差分析】绝对误差 {error:.8g}")
     
-    # 5. 假设检验 (二项分布 Z-Test)
-    
-    p_hat = stats['abnormal_rate'] # 模拟频率
-    p_0 = formula_val              # 理论概率 (零假设)
-    n = n_trials                   # 样本量
-
-    # 检查 Z 检验的条件 (np.isclose 避免浮点数比较问题)
-    if np.isclose(p_0, 0.0) or np.isclose(p_0, 1.0) or n * p_0 < 5 or n * (1 - p_0) < 5:
-        # 概率接近0或1，或样本量/概率太小，不适合用正态近似，直接比较
-        # 此时 P值通常设置为 1.0 或 0.0
-        p_value = 1.0 if np.isclose(p_hat, p_0, atol=2e-3) else 0.0
-        print("注意: 概率接近0或1，或np太小，未进行严格Z检验。")
-    else:
-        # Z 统计量计算: Z = (p̂ - p₀) / SE
-        standard_error = np.sqrt(p_0 * (1 - p_0) / n)
-        z_stat = (p_hat - p_0) / standard_error
-        
-        # P 值计算 (双尾检验): P = 2 * P(Z > |z_stat|)
-        p_value = 2 * (1 - norm.cdf(np.abs(z_stat)))
-
-    print(f"【Z检验 P值】: {p_value:.6f} (显著性水平={SIGNIFICANCE_LEVEL})")
+    # 5. 直接使用成功次数。稀有事件、小样本和概率为 0 或 1 的情形同样适用。
+    p_value = binomtest(stats['abnormal_count'], n_trials, formula_val).pvalue
+    print(f"【精确二项检验 P值】: {p_value:.6g} (显著性水平={SIGNIFICANCE_LEVEL})")
     
     # 6. 判定和异常抛出
     if p_value < SIGNIFICANCE_LEVEL:
@@ -1315,7 +1297,7 @@ def run_test_case2(title, description, sim_params, n_trials=20000):
         print("=> 拒绝零假设：公式预期与模拟频率存在显著差异。")
         raise Exception(f"公式与模拟结果不符 (P值过低: {p_value:.6f})")
     else:
-        print("假设检验通过: 公式预期与模拟频率无显著差异 (接受零假设)。")
+        print("未拒绝零假设，公式预期与模拟频率无显著差异。")
 
     # 打印详细统计
     print_statistics_abnormal(stats)
