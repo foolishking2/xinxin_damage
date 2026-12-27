@@ -138,6 +138,76 @@ class Overlord(BattleCase):
                    special_type="magic", emblem_type="overlord", emblem_level=3)
 
 
+class ParameterChecks(unittest.TestCase):
+    def test_emblem_and_combo_must_match(self):
+        """不接受无章却有等级、非连击却多次攻击的配置。"""
+        for level in (1, 2, 3):
+            with self.subTest(level=level), self.assertRaisesRegex(ValueError, "emblem_level"):
+                battle(emblem_level=level)
+        for kind in (None, "solid", "mimic", "magic"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "k_value"):
+                battle(special_type=kind, k_value=3)
+        self.assertEqual(battle(special_type="k_combo", k_value=3).k_value, 3)
+
+    def test_evasion_interval(self):
+        """闪避可以接近 100%，不能达到 100%。必定暴击仍然合法。"""
+        for field in ("m_eva", "h_eva"):
+            for rate in (0, 0.992, 0.999, math.nextafter(1, 0)):
+                with self.subTest(field=field, rate=rate):
+                    self.assertEqual(getattr(battle(**{field: rate}), field), rate)
+            for rate in (-0.1, 1, math.nan):
+                with self.subTest(field=field, rate=rate), self.assertRaisesRegex(ValueError, field):
+                    battle(**{field: rate})
+        self.assertEqual(battle(h_crit=1, m_crit=1).calculate_formula_expectation(), 0)
+
+
+class Precision(unittest.TestCase):
+    def test_no_retaliation_is_exactly_zero(self):
+        """首刀必杀时，暴击率不应让勇士多扣血或回血。"""
+        for badge, level in [(None, 0), ("hero", 1), ("sage", 3)]:
+            for crit in (0.07, 0.13, 0.20, 1):
+                with self.subTest(badge=badge, crit=crit):
+                    sim = battle(m_hp=1, h_crit=crit, emblem_type=badge, emblem_level=level)
+                    self.assertEqual(sim.calculate_formula_expectation(), 0)
+
+    def test_rare_retaliation_is_not_rounded_away(self):
+        """命中就能击杀。单击勇士被闪避一次，双击勇士连续被闪避两次，才会受到反击。"""
+        p = 1e-12
+        for params, misses in [({}, 1), (dict(emblem_type="hero", emblem_level=2), 2),
+                               (dict(emblem_type="overlord", emblem_level=3, special_type="magic"), 1)]:
+            with self.subTest(params=params):
+                sim = battle(m_hp=1, m_eva=p, **params)
+                expected = 10 * p**misses / (1 - p**misses)
+                self.assertTrue(math.isclose(sim.calculate_formula_expectation(), expected, rel_tol=1e-12))
+        # 暴击几乎必杀，只有不暴击时才会受到一次反击。
+        crit = math.nextafter(1, 0)
+        self.assertEqual(battle(h_crit=crit).calculate_formula_expectation(), 10 * (1 - crit))
+
+    def test_near_total_evasion(self):
+        """闪避率接近 1 时，按几何分布核对反击次数和异常概率。"""
+        p = math.nextafter(1, 0)
+        for badge, level, shots in [(None, 0, 1), ("hero", 2, 2), ("sage", 1, 1), ("overlord", 2, 1)]:
+            with self.subTest(badge=badge):
+                # 霸者对魔攻怪没有反弹，便于用同一个闭式解验证。
+                magic = badge == "overlord"
+                sim = battle(m_hp=1, m_eva=p, emblem_type=badge, emblem_level=level,
+                             special_type="magic" if magic else None, abnormal_prob=1-p)
+                expected = 10 * p**shots / (1 - p**shots)
+                risk = 0 if magic else p**shots * (1 - p) / ((1 - p**shots) + p**shots * (1 - p))
+                self.assertTrue(math.isclose(sim.calculate_formula_expectation(), expected, rel_tol=1e-12))
+                self.assertAlmostEqual(sim.calculate_abnormal_probability(), risk)
+
+    def test_rare_counter_or_instant_kill(self):
+        """勇士几乎总能闪避。以命中为条件，纯反弹击杀的期望损血不变。"""
+        u = math.nextafter(1, 0)
+        sim = battle(m_hp=1, m_def=20, h_eva=u, emblem_type="overlord", emblem_level=1)
+        self.assertAlmostEqual(sim.calculate_formula_expectation(), 10 * 0.94 / 0.06)
+        self.assertAlmostEqual(sim.calculate_abnormal_probability(), 0.2 / (1 - 0.8 * 0.94))
+        # 贤者每次闪避回复 2，第二次反击仅在第一次没有秒杀时发生。
+        sage = battle(m_hp=3, h_def=11, h_eva=u, emblem_type="sage", emblem_level=3)
+        self.assertAlmostEqual(sage.calculate_formula_expectation(), -2 * u * (2 - 0.16 * (1 - u)))
+
+
 class BoundaryCases(unittest.TestCase):
     """普通反伤为零以及单次异常概率极小时的边界。"""
 

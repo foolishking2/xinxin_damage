@@ -79,6 +79,35 @@ class StatisticalChecks(unittest.TestCase):
     params = dict(m_hp=2, m_atk=10, m_def=0, m_eva=0, m_crit=0,
                   h_atk=1, h_def=0, h_eva=0, h_crit=0, abnormal_prob=0.01)
 
+    def test_zero_variance_cannot_reject_rare_damage(self):
+        """二阶勇者面对 1% 闪避，连续两万场无伤的概率仍约为 13.53%。"""
+        params = dict(self.params, m_hp=1, m_eva=0.01, emblem_type="hero", emblem_level=2)
+        self.assertAlmostEqual(MagicTowerSimulator(**params).calculate_formula_expectation(), 10 / 9999)
+        with patch("damage.random", random.Random(6)), redirect_stdout(io.StringIO()) as log:
+            run_test_case("整批无伤", "", params, 20000)
+        self.assertIn("样本信息不足", log.getvalue())
+        self.assertNotIn("P值", log.getvalue())
+        self.assertNotIn("检验通过", log.getvalue())
+
+    def test_insufficient_or_invalid_trials(self):
+        """一场不能估计样本方差。模拟次数为零或负数应明确报错。"""
+        with patch("damage.random", random.Random(42)), redirect_stdout(io.StringIO()) as log:
+            run_test_case("单次", "", self.params, 1)
+        self.assertIn("样本信息不足", log.getvalue())
+        sim = battle(abnormal_prob=0)
+        for method in (sim.monte_carlo_simulation, sim.monte_carlo_simulation_abnormal):
+            for n in (0, -1, 1.5):
+                with self.subTest(method=method.__name__, n=n), self.assertRaisesRegex(ValueError, "n_trials"):
+                    method(n)
+
+    def test_damage_test_still_rejects_a_clear_mismatch(self):
+        """样本存在变异时仍正常检验，不放过明显错误的公式。"""
+        params = dict(self.params, m_crit=0.5)
+        with patch.object(MagicTowerSimulator, "calculate_formula_expectation", return_value=100), \
+             patch("damage.random", random.Random(42)), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(Exception, "P值"):
+                run_test_case("明显差异", "", params, 100)
+
     def test_rare_event(self):
         """理论概率 1%，100 场出现 2 次合理，出现 15 次则应报错。"""
         def observe(count):

@@ -80,6 +80,8 @@ class MagicTowerSimulator:
 
         if not isinstance(k_value, int) or k_value <= 0:
             raise ValueError(f"Combo count (k_value) must be a positive integer.")
+        if special_type != 'k_combo' and k_value != 1:
+            raise ValueError("k_value must be 1 unless special_type='k_combo'.")
 
         non_negative_ints = {
             "m_atk": m_atk, "m_def": m_def, 
@@ -95,11 +97,12 @@ class MagicTowerSimulator:
             "h_eva": h_eva, "h_crit": h_crit, "abnormal_prob": abnormal_prob
         }
         for name, val in probs.items():
+            if name in ('m_eva', 'h_eva'):
+                if not isinstance(val, (int, float)) or not 0 <= val < 1:
+                    raise ValueError(f"'{name}' must be in [0, 1).")
+                continue
             if not isinstance(val, (int, float)) or not (0 <= val <= 1):
                 raise ValueError(f"Probability '{name}' must be a float between 0 and 1.")
-            
-        if m_eva > 0.991 or h_eva > 0.991:
-            raise ValueError("Evasion rates must be strictly less than 1 to avoid infinite loops.")
 
         valid_emblems = {None, 'sage', 'hero', 'overlord'}
         if emblem_type not in valid_emblems:
@@ -108,8 +111,10 @@ class MagicTowerSimulator:
         if not isinstance(emblem_level, int) or not (0 <= emblem_level <= 3):
             raise ValueError(f"Emblem level must be an integer between 0 and 3. Got: {emblem_level}")
         
+        if emblem_type is None and emblem_level != 0:
+            raise ValueError("emblem_level must be 0 when emblem_type is None.")
         if emblem_type is not None and emblem_level == 0:
-            raise ValueError("Emblem level must be at least 1 if emblem_type is specified.")
+            raise ValueError("emblem_level must be at least 1 if emblem_type is specified.")
         
         # =========================
         # 2. 属性赋值
@@ -132,7 +137,7 @@ class MagicTowerSimulator:
         self.h_def_thresh = h_def_thresh
         
         self.special_type = special_type
-        self.k_value = k_value if special_type == 'k_combo' else 1
+        self.k_value = k_value
         if self.special_type == 'magic':
             abnormal_prob = 0
         self.abnormal_prob = float(abnormal_prob)
@@ -410,11 +415,17 @@ class MagicTowerSimulator:
 
         return total_hero_damage_taken
 
+    @staticmethod
+    def _validate_trials(n_trials):
+        if isinstance(n_trials, bool) or not isinstance(n_trials, (int, np.integer)) or n_trials < 1:
+            raise ValueError("n_trials must be a positive integer.")
+
     def monte_carlo_simulation(self, n_trials=10000):
         """
         运行多次模拟，计算详细统计指标。
         返回一个包含统计数据的字典。
         """
+        self._validate_trials(n_trials)
         results = []
         
         # 批量运行模拟
@@ -441,7 +452,7 @@ class MagicTowerSimulator:
             "median": np.median(results_array),
             "max": np.max(results_array),
             "min": np.min(results_array),
-            "std": np.std(results_array, ddof=1)
+            "std": np.std(results_array, ddof=1) if n_trials >= 2 else np.nan
         }
         
         return stats
@@ -451,6 +462,7 @@ class MagicTowerSimulator:
         运行多次模拟，计算进入异常状态的次数。
         返回一个包含统计数据的字典。
         """        
+        self._validate_trials(n_trials)
         if not self.have_abnormal:
             return {
                 "count": n_trials,
@@ -482,6 +494,23 @@ class MagicTowerSimulator:
         return stats
 
 
+    @staticmethod
+    def _at_least_once(probability, count):
+        """稳定计算 1 - (1 - probability)**count，保留极小的正概率。"""
+        if count == 1 or probability == 0 or probability == 1:
+            return probability
+        return -math.expm1(count * math.log1p(-probability))
+
+    def _standard_retaliations(self, hits):
+        """每轮一刀，且不能反弹或秒杀时，怪物的期望反击轮数。"""
+        p, v = self.m_eva, self.h_crit
+        # 当命中就能击杀或仅暴击能一击杀敌时，直接数反击，避免两个接近 1 的数相减。
+        if hits == 1:
+            return p / (1 - p)
+        if hits == 2:
+            return (p + (1 - v)) / (1 - p)
+        return (hits * (1 + v) + v * (1 - (-v)**hits)) / ((1 - p) * (1 + v)**2) - 1
+
     def calculate_formula_expectation(self):
         """
         计算期望伤害精确值的公式解。
@@ -496,12 +525,12 @@ class MagicTowerSimulator:
             if hero_base <= 0:
                 return np.nan
                 
-            M = np.ceil(H / hero_base)
+            M = (H + hero_base - 1) // hero_base
             effective_h_def = 0 if self.special_type == 'magic' else self.h_def
             monster_base = self._calculate_base_damage(self.m_atk, effective_h_def, self.h_def_thresh)
             monster_dmg_per_turn = self.k_value * monster_base * (1 - u) * (1 + q)
             
-            expected_turns = 1 / ((1 - p) * ((1 + v) ** 2)) * (M * (1 + v) + v * (1 - (-v) ** M)) - 1
+            expected_turns = self._standard_retaliations(M)
             
             return monster_dmg_per_turn * expected_turns
         elif self.emblem_type == 'overlord':
@@ -570,6 +599,8 @@ class MagicTowerSimulator:
             if all(x == 0 for x in mm) and not self._can_win_by_counter():
                 return np.nan
 
+            # 直接累加能削减怪物血量的概率，避免由 1 减去接近 1 的零伤概率。
+            progress = math.fsum(prob for prob, damage in zip(qq, mm) if damage > 0)
             if self.special_type != 'magic':           
                 # 怪物对勇士的进攻手段
                 pp = np.zeros(6)
@@ -610,6 +641,10 @@ class MagicTowerSimulator:
                 F = np.zeros((K+2, H+1))
                 G = np.zeros((K+2, H+1))
                 for h in range(1, H+1):
+                    # 分母 1-A[K+1] 与 1-C[K+1] 均为本轮不回到原状态的概率。
+                    escape = progress
+                    if counter > 0 or h <= counter_big:
+                        escape += (1 - progress) * self._at_least_once(pp[1], K)
                     # 计算F[0][h]
                     # 维护表达式：F[0][h] = A[i] * F[i][h] + B[i]    (1<= i <= K+1) 直到循环回到 F[0][h]
                     A = np.zeros(K+2)
@@ -628,8 +663,7 @@ class MagicTowerSimulator:
                                 B[i+1] += pp[1] * A[i] * (F[i+1][h - counter] + 1)
                         A[i+1] += (1 - pp[1]) * A[i]
                         B[i+1] += B[i]
-                    assert(A[K+1] < 1 - 1e-6)
-                    F[0][h] = B[K+1] / (1 - A[K+1])
+                    F[0][h] = B[K+1] / escape
                     F[K+1][h] = F[0][h]
                     # 计算F[i][h] (1<= i <= K)
                     for i in range(K, 0,-1):
@@ -654,8 +688,7 @@ class MagicTowerSimulator:
                                 D[i+1] += pp[1] * C[i] * G[i+1][h - counter]
                         C[i+1] += (1 - pp[1]) * C[i]
                         D[i+1] += D[i] + (1 - pp[1]) * C[i]
-                    assert(C[K+1] < 1 - 1e-6)
-                    G[0][h] = D[K+1] / (1 - C[K+1])
+                    G[0][h] = D[K+1] / escape
                     G[K+1][h] = G[0][h]
                     # 计算G[i][h] (1<= i <= K)
                     for i in range(K, 0,-1):
@@ -676,17 +709,13 @@ class MagicTowerSimulator:
                 # 定义F[H]为怪物血量为H时，直到怪物死亡，勇士对怪物发起攻击的次数期望
                 F = np.zeros(H+1)
                 for h in range(1, H+1):
-                    # F[H] = A * F[H] + B
-                    A = 0
-                    B = 1   
+                    B = 1
                     for i in range(5):
-                        if mm[i]==0:
-                            A += qq[i]
-                        else:
+                        if mm[i] > 0:
                             B += qq[i] * F[max(0, h - mm[i])]
-                    assert(A < 1 - 1e-6)
-                    F[h] = B / (1 - A)
-                expected_turns = F[H] - 1
+                    F[h] = B / progress
+                # 扣除第一刀后所需的攻击次数等于怪物的反击轮数。
+                expected_turns = math.fsum(prob * F[H - x] for prob, x in zip(qq, mm) if x < H)
                 return monster_dmg_per_turn * expected_turns
             
         elif self.emblem_type == 'sage':
@@ -694,14 +723,19 @@ class MagicTowerSimulator:
             if hero_base <= 0:
                 return np.nan
                 
-            M = int(np.ceil(H / hero_base))
+            M = (H + hero_base - 1) // hero_base
             effective_h_def = 0 if self.special_type == 'magic' else self.h_def
             monster_base = self._calculate_base_damage(self.m_atk, effective_h_def, self.h_def_thresh)
             
             if not self.special_type == 'magic' and monster_base==0 and self.h_atk > self.m_def:
                 # 可能触发秒杀
 
-                p1 = 1 - 0.16 * (1 - u)  # 每次怪物攻击不被秒杀的概率
+                kill = 0.16 * (1 - u)
+                p1 = 1 - kill
+                end = self._at_least_once(kill, K)
+                # 一轮中未触发秒杀的攻击次数期望为 p1 + ... + p1**K。
+                nonlethal = p1 * (end / kill)
+                escape = (1 - p) + p * end
                 if self.emblem_level == 1:
                     monster_dmg_per_turn = - 0.61 * u * (self._round_half_up(self.m_atk / 5)) / p1
                 elif self.emblem_level == 2:
@@ -712,15 +746,12 @@ class MagicTowerSimulator:
                 # F[M]为怪物剩余标准回合数为M时，直到怪物死亡，怪物对勇士进行的没有触发秒杀的攻击次数。
                 F = np.zeros(M+1)
                 for m in range(1, M+1):
-                    # F[M] = A * F[M] + B
-                    A = p * p1 ** K
-                    B = p * (p1**K*(-p1)/(1-p1)+p1/(1-p1))
+                    B = p * nonlethal
                     if m >= 2:
-                        B += (1 - p) * (1 - v) * (p1**K * (F[m-1]-p1/(1-p1)) +p1/(1-p1) )
+                        B += (1 - p) * (1 - v) * (nonlethal + p1**K * F[m-1])
                     if m >= 3:
-                        B += (1 - p) * v * (p1**K * (F[m-2]-p1/(1-p1)) +p1/(1-p1) )
-                    assert(A < 1 - 1e-6)
-                    F[m] = B / (1 - A)
+                        B += (1 - p) * v * (nonlethal + p1**K * F[m-2])
+                    F[m] = B / escape
                 expected_turns = F[M]
 
                 return monster_dmg_per_turn * expected_turns
@@ -746,7 +777,7 @@ class MagicTowerSimulator:
 
                 monster_dmg_per_turn -= sage_reduction_evasion_heal + sage_reduction_energy
                 monster_dmg_per_turn *= self.k_value
-                expected_turns = 1 / ((1 - p) * ((1 + v) ** 2)) * (M * (1 + v) + v * (1 - (-v) ** M)) - 1
+                expected_turns = self._standard_retaliations(M)
                 
                 return monster_dmg_per_turn * expected_turns
 
@@ -808,7 +839,6 @@ class MagicTowerSimulator:
                         A += qq[i]
                     else:
                         B += qq[i] * F[max(0, h - mm[i])]
-                assert(A < 1 - 1e-6)
                 F[h] = B / (1 - A)
             
             # G[H]为怪物血量为H时，直到怪物死亡，勇士对怪物发起攻击的次数为奇数的概率
@@ -825,24 +855,28 @@ class MagicTowerSimulator:
                         D -= qq[i] * G[max(0, h - mm[i])]
                 G[h] = D / (1 - C)
 
-            expected_turns = (F[H] + G[H]) / 2 - 1
+            # 先结算勇士的首轮两刀。剩余攻击次数 N 对应 ceil(N/2) 轮反击，
+            # 即 (E[N] + P(N 为奇数)) / 2，避免先加一轮再减去一轮导致小值消失。
+            expected_turns = math.fsum(
+                px * py * (F[H - x - y] + G[H - x - y]) / 2
+                for px, x in zip(qq, mm) for py, y in zip(qq, mm)
+                if x + y < H
+            )
             return monster_dmg_per_turn * expected_turns
 
         else:
             raise Exception('Unknown emblem_type.')
 
     def _abnormal_combo_probabilities(self, can_instant_kill):
-        """无反弹时，一轮连击内既未异常也未秒杀的概率，以及先触发异常的概率。"""
+        """无反弹时，返回本轮被异常或秒杀打断的概率，以及先触发异常的概率。"""
         hit = 1 - self.h_eva
         kill = 0.16 if can_instant_kill else 0.0
         risk = hit * (1 - kill) * self.abnormal_prob
         stop = risk + hit * kill
-        if self.k_value == 1 or stop == 0 or stop == 1:
-            return 1 - stop, risk
-
-        # 直接做 1 - (1 - stop)**K 会把很小的正概率消成零。
-        log_continue = self.k_value * math.log1p(-stop)
-        return math.exp(log_continue), -math.expm1(log_continue) * (risk / stop)
+        if self.k_value == 1 or stop == 0:
+            return stop, risk
+        end = self._at_least_once(stop, self.k_value)
+        return end, end * (risk / stop)
 
     @staticmethod
     def _checked_probability(value):
@@ -872,7 +906,7 @@ class MagicTowerSimulator:
             hero_base = self._calculate_base_damage(self.h_atk, self.m_def, self.h_atk_thresh)
             if hero_base <= 0:
                 return np.nan
-            M = int(np.ceil(H / hero_base))
+            M = (H + hero_base - 1) // hero_base
 
             # 勇士对怪物的进攻手段
             qq = np.zeros(3)
@@ -887,23 +921,21 @@ class MagicTowerSimulator:
             qq[2] = (1-p) * v
             mm[2] = 2
 
-            survive, risk = self._abnormal_combo_probabilities(can_instant_kill)
+            end, risk = self._abnormal_combo_probabilities(can_instant_kill)
+            survive = 1 - end
+            escape = (1 - p) + p * end
 
             # F[M]表示怪物剩余M次被勇士标准攻击后死亡，下一步为勇士攻击，勇士此时没有异常状态，而战后勇士进入异常状态的概率
             F = np.zeros(M+1)
             for m in range(1, M+1):
-                # F[M] = A * F[M] + B
-                A = 0
                 B = 0
                 for i in range(3):
                     if m - mm[i] > 0:
                         if mm[i]==0:
-                            A += qq[i] * survive
                             B += qq[i] * risk
                         else:
                             B += qq[i] * (risk + survive * F[m-mm[i]])
-                assert(A < 1 - 1e-6)
-                F[m] = B / (1 - A)
+                F[m] = B / escape
             return self._checked_probability(F[M])
         elif self.emblem_type == 'hero':
             assert self.emblem_level >=2
@@ -941,7 +973,10 @@ class MagicTowerSimulator:
                 qq[2] = (1-p) * v
                 mm[2] = hero_base * 2
 
-            survive, risk = self._abnormal_combo_probabilities(can_instant_kill)
+            end, risk = self._abnormal_combo_probabilities(can_instant_kill)
+            survive = 1 - end
+            # 两次都被闪避且怪物的攻击未触发异常或秒杀，才会回到原状态。
+            escape = (1 - p) * (1 + p) + p * p * end
 
             # F[0][H]表示怪物生命值为H，下一步为勇士的第1次攻击，勇士此时没有异常状态，而战后勇士进入异常状态的概率
             # F[1][H]表示怪物生命值为H，下一步为勇士的第2次攻击，勇士此时没有异常状态，而战后勇士进入异常状态的概率
@@ -967,10 +1002,8 @@ class MagicTowerSimulator:
                     else:
                         B[2] += A[1] * qq[j] * F[2][max(0, h - mm[j])]
 
-                A[0] = A[2] * survive
                 B[0] = A[2] * risk + B[2]
-                assert(A[0] < 1 - 1e-6)
-                F[0][h] = B[0] / (1 - A[0])
+                F[0][h] = B[0] / escape
                 F[2][h] = risk + survive * F[0][h]
                 for j in range(5):
                     F[1][h] += qq[j] * F[2][max(0, h - mm[j])]
@@ -1038,6 +1071,7 @@ class MagicTowerSimulator:
                 return np.nan
 
             p0 = self.abnormal_prob
+            progress = math.fsum(prob for prob, damage in zip(qq, mm) if damage > 0)
 
             # p2表示怪物攻击勇士，没被闪避，没被反弹时，被勇士秒杀的概率
             p2 = 0
@@ -1065,6 +1099,11 @@ class MagicTowerSimulator:
                         A[1] += qq[j]
                     else:
                         B[1] += qq[j] * F[1][max(0, h - mm[j])]
+                # 单次怪物攻击使状态变化的条件是发生异常、秒杀或有效反弹。
+                on_counter = 1.0 if counter > 0 or h <= counter_big else p0
+                on_normal = p2 + (1 - p2) * p0
+                change = (1 - u) * (counter_prob * on_counter + (1 - counter_prob) * on_normal)
+                escape = progress + (1 - progress) * self._at_least_once(change, K)
                 for i in range(1, K+1):
                     X[i] = u + (1 - u) * (1 - counter_prob) * (1 - p2) * (1 - p0)
                     Y[i] = (1 - u) * counter_prob * p0 + (1 - u) * (1 - counter_prob) * (1 - p2) * p0
@@ -1075,8 +1114,7 @@ class MagicTowerSimulator:
                             Y[i] += (1 - u) * counter_prob * (1 - p0) * F[i+1][h - counter]
                     A[i+1] = X[i] * A[i]
                     B[i+1] = A[i] * Y[i] + B[i]
-                assert(A[K+1] < 1 - 1e-6)
-                F[0][h] = B[K+1] / (1 - A[K+1])
+                F[0][h] = B[K+1] / escape
                 F[K+1][h] = F[0][h]
                 # 计算F[i][h] (1<= i <= K)
                 for i in range(K, 0,-1):
@@ -1101,7 +1139,10 @@ def print_statistics(stats_dict):
         print(f"中位数 (Median) : {stats_dict['median']:.4f}")
         print(f"最大值 (Max)    : {stats_dict['max']:.4f}")
         print(f"最小值 (Min)    : {stats_dict['min']:.4f}")
-        print(f"标准差 (Std Dev): {stats_dict['std']:.4f}")
+        if stats_dict['count'] >= 2:
+            print(f"标准差 (Std Dev): {stats_dict['std']:.4f}")
+        else:
+            print("只有一个观测值，无法估计样本标准差。")
     print("-" * 30)
 
 def print_statistics_abnormal(stats_dict):
@@ -1195,15 +1236,15 @@ def run_test_case(title, description, sim_params, n_trials=20000):
     mu_0 = formula_val
     df = n - 1  # 自由度
 
-    if std_dev == 0 or n < 2:
-        p_value = 1.0 if np.isclose(mean_sim, mu_0) else 0.0
-    else:
-        # T 统计量计算: T = (X̄ - μ₀) / (s / √n)
-        t_stat = (mean_sim - mu_0) / (std_dev / np.sqrt(n))
-        
-        # P 值计算 (双尾检验): 使用 t 分布的累计分布函数 (cdf)
-        # p = 2 * P(T > |t_stat|)
-        p_value = 2 * t.sf(np.abs(t_stat), df=df)
+    if n < 2 or std_dev == 0:
+        # 罕见的损血事件可能一次也没抽到。样本方差为零不能推出总体方差为零。
+        reason = "模拟次数不足两次" if n < 2 else "所有样本损血相同"
+        print(f"样本信息不足，{reason}，无法进行 t 检验。")
+        print_statistics(stats)
+        return
+
+    t_stat = (mean_sim - mu_0) / (std_dev / np.sqrt(n))
+    p_value = 2 * t.sf(np.abs(t_stat), df=df)
 
     print(f"【T检验 P值】: {p_value:.6f} (自由度 df={df}, 显著性水平={SIGNIFICANCE_LEVEL})")
     
